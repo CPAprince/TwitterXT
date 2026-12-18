@@ -474,7 +474,10 @@ document.addEventListener("DOMContentLoaded", async () => {
             // Keep the original creation date for display; expiry uses queuedAt.
             createdAt: tweetElement.dataset.createdAt || result.updatedAt || new Date().toISOString(),
             authorId: currentUserId,
-            authorName: window.profileData?.name || "You",
+            authorName:
+              tweetElement.querySelector("[data-tweet-author-name]")?.textContent?.trim() ||
+              window.profileData?.name ||
+              "You",
             kind: "edit",
           });
         }

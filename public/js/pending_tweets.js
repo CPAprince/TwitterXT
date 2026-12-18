@@ -1,4 +1,7 @@
 (function () {
+  // Guard against double inclusion: a second copy would start a second polling loop.
+  if (window.PendingTweets) return;
+
   const STORAGE_PREFIX = "pending_tweets_";
   const MAX_AGE_MS = 15 * 60 * 1000; // 15 minutes
   const BACKOFF_INTERVALS = [3000, 5000, 10000, 20000, 30000];
