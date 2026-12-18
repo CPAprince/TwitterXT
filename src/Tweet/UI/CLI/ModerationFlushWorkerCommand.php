@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Twitter\Tweet\UI\CLI;
 
+use Closure;
 use DateTimeImmutable;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception as DBALException;
@@ -15,6 +16,7 @@ use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Lock\Exception\ExceptionInterface as LockExceptionInterface;
 use Symfony\Component\Lock\LockFactory;
+use Symfony\Component\Lock\LockInterface;
 use Throwable;
 use Twitter\Tweet\Application\Moderation\ModerationConfig;
 use Twitter\Tweet\Application\Moderation\ModerationFlushProcessorInterface;
@@ -29,13 +31,21 @@ final class ModerationFlushWorkerCommand extends Command implements SignalableCo
 
     private bool $shouldStop = false;
 
+    /** @var Closure(int): mixed */
+    private readonly Closure $sleeper;
+
+    /**
+     * @param (Closure(int): mixed)|null $sleeper Sleep function, replaceable in tests
+     */
     public function __construct(
         private readonly ModerationConfig $config,
         private readonly ModerationFlushProcessorInterface $processor,
         private readonly LockFactory $lockFactory,
         private readonly Connection $connection,
+        ?Closure $sleeper = null,
     ) {
         parent::__construct();
+        $this->sleeper = $sleeper ?? sleep(...);
     }
 
     protected function configure(): void
@@ -127,12 +137,16 @@ final class ModerationFlushWorkerCommand extends Command implements SignalableCo
                         // Ignore close error
                     }
 
-                    sleep($errorBackoff);
+                    if (!$this->sleepWithLock($lock, $errorBackoff, $output)) {
+                        return Command::FAILURE;
+                    }
                     $errorBackoff = min(self::MAX_ERROR_BACKOFF_SECONDS, $errorBackoff * 2);
                     continue;
                 } catch (Throwable $e) {
                     $output->writeln(sprintf('<error>Moderation worker error: %s</error>', $e->getMessage()));
-                    sleep($errorBackoff);
+                    if (!$this->sleepWithLock($lock, $errorBackoff, $output)) {
+                        return Command::FAILURE;
+                    }
                     $errorBackoff = min(self::MAX_ERROR_BACKOFF_SECONDS, $errorBackoff * 2);
                     continue;
                 }
@@ -155,7 +169,9 @@ final class ModerationFlushWorkerCommand extends Command implements SignalableCo
                         }
                     }
 
-                    sleep($sleepSeconds);
+                    if (!$this->sleepWithLock($lock, $sleepSeconds, $output)) {
+                        return Command::FAILURE;
+                    }
                     $errorBackoff = min(self::MAX_ERROR_BACKOFF_SECONDS, $errorBackoff * 2);
                     continue;
                 }
@@ -170,7 +186,9 @@ final class ModerationFlushWorkerCommand extends Command implements SignalableCo
                         $report->rateLimitReason ?? 'limit reached',
                         $secondsUntilNextMinute
                     ));
-                    sleep($secondsUntilNextMinute);
+                    if (!$this->sleepWithLock($lock, $secondsUntilNextMinute, $output)) {
+                        return Command::FAILURE;
+                    }
                 } elseif ($report->hasWork) {
                     $now = new DateTimeImmutable();
                     $output->writeln(sprintf(
@@ -196,6 +214,36 @@ final class ModerationFlushWorkerCommand extends Command implements SignalableCo
         } finally {
             $lock->release();
         }
+    }
+
+    /**
+     * Sleeps for the given number of seconds while keeping the worker lock alive.
+     *
+     * The lock TTL (moderation.worker.lock_ttl_seconds) is shorter than the longest
+     * sleeps (error backoff, Retry-After, waiting for the next rate-limit minute),
+     * so the lock is extended to cover the whole sleep plus one regular TTL as a margin.
+     * The next loop iteration refreshes it back to the regular TTL.
+     *
+     * @return bool false when the lock could not be extended (lost)
+     */
+    private function sleepWithLock(LockInterface $lock, int $seconds, OutputInterface $output): bool
+    {
+        if ($seconds <= 0) {
+            return true;
+        }
+
+        try {
+            $lock->refresh((float) ($seconds + $this->config->workerLockTtlSeconds));
+        } catch (LockExceptionInterface) {
+            $output->writeln('<error>Moderation worker lock lost. Stopping worker.</error>');
+
+            return false;
+        }
+
+        // A SIGTERM/SIGINT interrupts sleep(); the main loop then sees $shouldStop and exits.
+        ($this->sleeper)($seconds);
+
+        return true;
     }
 
     private function parseMemoryLimit(mixed $memoryLimit): int

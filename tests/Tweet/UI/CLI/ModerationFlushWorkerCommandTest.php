@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Twitter\Tests\Tweet\UI\CLI;
 
+use Closure;
 use Doctrine\DBAL\Connection;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Group;
@@ -63,14 +64,84 @@ final class ModerationFlushWorkerCommandTest extends TestCase
         $this->connection = $this->createMock(Connection::class);
     }
 
-    private function createCommand(): ModerationFlushWorkerCommand
+    private function createCommand(?Closure $sleeper = null): ModerationFlushWorkerCommand
     {
         return new ModerationFlushWorkerCommand(
             $this->config,
             $this->processor,
             $this->lockFactory,
             $this->connection,
+            $sleeper,
         );
+    }
+
+    /**
+     * Builds a fake sleeper that records requested sleeps and stops the worker after the first one.
+     *
+     * @param list<int>                         $sleeps
+     * @param ModerationFlushWorkerCommand|null $command
+     */
+    private function stoppingSleeper(array &$sleeps, ?ModerationFlushWorkerCommand &$command): Closure
+    {
+        return static function (int $seconds) use (&$sleeps, &$command): void {
+            $sleeps[] = $seconds;
+            $command?->handleSignal(defined('SIGTERM') ? SIGTERM : 15);
+        };
+    }
+
+    #[Test]
+    public function extendsLockToCoverRateLimitSleepLongerThanLockTtl(): void
+    {
+        $refreshTtls = [];
+        $this->lock->method('acquire')->willReturn(true);
+        $this->lock->method('isAcquired')->willReturn(true);
+        $this->lock->method('refresh')->willReturnCallback(static function (?float $ttl = null) use (&$refreshTtls): void {
+            $refreshTtls[] = $ttl;
+        });
+        $this->lockFactory->method('createLock')->willReturn($this->lock);
+
+        $this->processor->method('processOnce')
+            ->willReturn(ModerationFlushReport::rateLimitDenied('tpm', 10, 5_000));
+
+        $sleeps = [];
+        $command = null;
+        $command = $this->createCommand($this->stoppingSleeper($sleeps, $command));
+        $output = new BufferedOutput();
+        $exitCode = $command->run(new ArrayInput([]), $output);
+
+        self::assertSame(Command::SUCCESS, $exitCode);
+        self::assertStringNotContainsString('lock lost', $output->fetch());
+        self::assertCount(1, $sleeps);
+        self::assertGreaterThanOrEqual(1, $sleeps[0]);
+        self::assertLessThanOrEqual(60, $sleeps[0]);
+        // First refresh: regular TTL at the start of the loop; second: extended before sleeping.
+        self::assertSame([null, (float) ($sleeps[0] + 30)], $refreshTtls);
+    }
+
+    #[Test]
+    public function returnsFailureWhenLockCannotBeExtendedBeforeSleep(): void
+    {
+        $this->lock->method('acquire')->willReturn(true);
+        $this->lock->method('isAcquired')->willReturn(true);
+        $this->lock->method('refresh')->willReturnCallback(static function (?float $ttl = null): void {
+            if (null !== $ttl) {
+                throw new LockExpiredException('Lock expired');
+            }
+        });
+        $this->lockFactory->method('createLock')->willReturn($this->lock);
+
+        $this->processor->method('processOnce')
+            ->willReturn(ModerationFlushReport::rateLimitDenied('tpm', 10, 5_000));
+
+        $sleeps = [];
+        $command = null;
+        $command = $this->createCommand($this->stoppingSleeper($sleeps, $command));
+        $output = new BufferedOutput();
+        $exitCode = $command->run(new ArrayInput([]), $output);
+
+        self::assertSame(Command::FAILURE, $exitCode);
+        self::assertSame([], $sleeps);
+        self::assertStringContainsString('Moderation worker lock lost', $output->fetch());
     }
 
     #[Test]
