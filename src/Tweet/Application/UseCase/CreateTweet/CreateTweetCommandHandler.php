@@ -24,17 +24,11 @@ final readonly class CreateTweetCommandHandler implements CreateTweetCommandHand
 
         $this->tweetRepository->add($tweet);
 
-        $status = match ($tweet->moderationStatus()) {
-            Tweet::MODERATION_APPROVED => 'approved',
-            Tweet::MODERATION_REJECTED => 'rejected',
-            default => 'pending',
-        };
-
         return new CreateTweetCommandResult(
             $tweet->id(),
             $tweet->createdAt(),
             $tweet->updatedAt(),
-            $status,
+            $tweet->moderationStatusName(),
         );
     }
 }

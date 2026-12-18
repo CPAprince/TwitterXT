@@ -7,7 +7,6 @@ namespace Twitter\Tweet\Application\UseCase\GetTweetModerationStatus;
 use Override;
 use Twitter\Tweet\Domain\Tweet\Exception\TweetAccessDeniedException;
 use Twitter\Tweet\Domain\Tweet\Exception\TweetNotFoundException;
-use Twitter\Tweet\Domain\Tweet\Model\Tweet;
 use Twitter\Tweet\Domain\Tweet\Model\TweetRepository;
 
 final readonly class GetTweetModerationStatusCommandHandler implements GetTweetModerationStatusCommandHandlerInterface
@@ -29,15 +28,9 @@ final readonly class GetTweetModerationStatusCommandHandler implements GetTweetM
             throw new TweetAccessDeniedException($command->userId);
         }
 
-        $status = match ($tweet->moderationStatus()) {
-            Tweet::MODERATION_APPROVED => 'approved',
-            Tweet::MODERATION_REJECTED => 'rejected',
-            default => 'pending',
-        };
-
         return new GetTweetModerationStatusResponse(
             tweetId: $tweet->id(),
-            status: $status,
+            status: $tweet->moderationStatusName(),
             reason: $tweet->moderationReason(),
         );
     }

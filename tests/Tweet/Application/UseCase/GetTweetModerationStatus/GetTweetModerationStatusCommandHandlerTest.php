@@ -90,6 +90,26 @@ final class GetTweetModerationStatusCommandHandlerTest extends TestCase
     }
 
     #[Test]
+    public function handleReturnsFailedStatusForFailedTweet(): void
+    {
+        $authorId = '019b5f3f-d110-7908-9177-5df439942a8b';
+        $tweet = Tweet::create($authorId, 'Tweet the provider could not check');
+        $tweet->failModeration();
+        $tweetId = $tweet->id();
+
+        $this->tweetRepository
+            ->expects(self::once())
+            ->method('getById')
+            ->with($tweetId)
+            ->willReturn($tweet);
+
+        $result = $this->handler->handle(new GetTweetModerationStatusCommand($tweetId, $authorId));
+
+        self::assertSame($tweetId, $result->tweetId);
+        self::assertSame('failed', $result->status);
+    }
+
+    #[Test]
     public function handleThrowsAccessDeniedExceptionWhenUserIsNotAuthor(): void
     {
         $authorId = '019b5f3f-d110-7908-9177-5df439942a8b';

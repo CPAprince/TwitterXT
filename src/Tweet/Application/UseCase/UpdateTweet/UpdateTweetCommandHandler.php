@@ -8,7 +8,6 @@ use Override;
 use Twitter\Tweet\Application\Moderation\TweetModerationPolicyInterface;
 use Twitter\Tweet\Domain\Tweet\Exception\TweetAccessDeniedException;
 use Twitter\Tweet\Domain\Tweet\Exception\TweetNotFoundException;
-use Twitter\Tweet\Domain\Tweet\Model\Tweet;
 use Twitter\Tweet\Domain\Tweet\Model\TweetRepository;
 
 final readonly class UpdateTweetCommandHandler implements UpdateTweetCommandHandlerInterface
@@ -39,12 +38,6 @@ final readonly class UpdateTweetCommandHandler implements UpdateTweetCommandHand
 
         $this->tweetRepository->flush();
 
-        $status = match ($tweet->moderationStatus()) {
-            Tweet::MODERATION_APPROVED => 'approved',
-            Tweet::MODERATION_REJECTED => 'rejected',
-            default => 'pending',
-        };
-
-        return new UpdateTweetCommandResult($tweet->content(), $tweet->updatedAt(), $status);
+        return new UpdateTweetCommandResult($tweet->content(), $tweet->updatedAt(), $tweet->moderationStatusName());
     }
 }

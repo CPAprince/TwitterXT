@@ -112,6 +112,21 @@ final class Tweet
         return $this->moderationStatus;
     }
 
+    /**
+     * Public (API/frontend) name of the moderation status.
+     *
+     * @return 'pending'|'approved'|'rejected'|'failed'
+     */
+    public function moderationStatusName(): string
+    {
+        return match ($this->moderationStatus) {
+            self::MODERATION_APPROVED => 'approved',
+            self::MODERATION_REJECTED => 'rejected',
+            self::MODERATION_FAILED => 'failed',
+            default => 'pending',
+        };
+    }
+
     public function moderatedAt(): ?DateTimeImmutable
     {
         return $this->moderatedAt;
@@ -141,6 +156,13 @@ final class Tweet
         $this->moderationStatus = self::MODERATION_REJECTED;
         $this->moderatedAt = new DateTimeImmutable();
         $this->moderationReason = $reason;
+    }
+
+    public function failModeration(): void
+    {
+        $this->moderationStatus = self::MODERATION_FAILED;
+        $this->moderatedAt = new DateTimeImmutable();
+        $this->moderationReason = null;
     }
 
     public function moderationVersion(): int

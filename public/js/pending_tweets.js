@@ -189,16 +189,19 @@
             if (currentPathId === item.id) {
               window.location.reload();
             }
-          } else if (status === "rejected") {
+          } else if (status === "rejected" || status === "failed") {
             remove(item.id, item.authorId);
 
             document
               .querySelectorAll(`.tweet[data-tweet-id="${item.id}"]`)
               .forEach((el) => el.remove());
 
-            showRejectionAlert(
-              "Your tweet was not published: it did not pass moderation"
-            );
+            const message =
+              status === "failed"
+                ? "Your tweet could not be checked by moderation. Please try posting it again."
+                : "Your tweet was not published: it did not pass moderation.";
+
+            showRejectionAlert(message);
 
             const currentPathId = window.location.pathname
               .replace("/t/", "")
@@ -208,8 +211,7 @@
               if (errorBlock) {
                 const details = document.getElementById("tweet-error-details");
                 if (details) {
-                  details.textContent =
-                    "Your tweet was not published: it did not pass moderation.";
+                  details.textContent = message;
                 }
                 errorBlock.style.display = "block";
               }
