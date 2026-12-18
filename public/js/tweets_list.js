@@ -86,24 +86,27 @@
 
     for (const pending of pendingList) {
       const serverIndex = result.findIndex((t) => t?.id === pending.id);
-      if (serverIndex >= 0) {
-        // Server already returned this tweet approved - clear from local pending
-        window.PendingTweets.remove(pending.id, currentUserId);
-        continue;
-      }
 
       if (pending.kind === "edit") {
-        const existingIdx = result.findIndex((t) => t?.id === pending.id);
-        if (existingIdx >= 0) {
-          result[existingIdx] = {
-            ...result[existingIdx],
+        if (serverIndex >= 0) {
+          // The server (possibly a cached feed) still has the previous approved text:
+          // show the edited text in place with the badge. The local copy is dropped
+          // only when status polling returns approved/rejected/failed.
+          result[serverIndex] = {
+            ...result[serverIndex],
             content: pending.content,
             isPending: true,
           };
           continue;
         }
+      } else if (serverIndex >= 0) {
+        // A new tweet is in the server feed only after approval - clear the local copy
+        window.PendingTweets.remove(pending.id, currentUserId);
+        continue;
       }
 
+      // Not in the server list (hidden while pending): show the local copy on top.
+      // For edits createdAt is the tweet's original creation date.
       result.unshift({
         id: pending.id,
         content: pending.content,
@@ -132,7 +135,10 @@
     const likes = t?.likesCount ?? 0;
     const isPending = !!t?.isPending;
 
-    if (root) root.dataset.tweetId = tweetId;
+    if (root) {
+      root.dataset.tweetId = tweetId;
+      root.dataset.createdAt = createdAt;
+    }
 
     const authorLink = node.querySelector("[data-tweet-author-link]");
     const authorNameEl = node.querySelector("[data-tweet-author-name]");

@@ -37,10 +37,10 @@
       let hadExpired = false;
 
       for (const item of list) {
-        const createdTime = item?.createdAt
-          ? new Date(item.createdAt).getTime()
-          : now;
-        if (now - createdTime <= MAX_AGE_MS) {
+        // queuedAt = when the item was sent to moderation; createdAt may be much older for edits.
+        const queuedAt = item?.queuedAt || item?.createdAt;
+        const queuedTime = queuedAt ? new Date(queuedAt).getTime() : now;
+        if (now - queuedTime <= MAX_AGE_MS) {
           valid.push(item);
         } else {
           hadExpired = true;
@@ -80,6 +80,7 @@
       id: item.id,
       content: item.content || "",
       createdAt: item.createdAt || new Date().toISOString(),
+      queuedAt: new Date().toISOString(),
       authorId: uid,
       authorName: item.authorName || window.profileData?.name || "You",
       kind: item.kind || "create",

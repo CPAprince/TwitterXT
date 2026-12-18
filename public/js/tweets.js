@@ -471,7 +471,8 @@ document.addEventListener("DOMContentLoaded", async () => {
           window.PendingTweets.add({
             id: tweetId,
             content: result.content || content,
-            createdAt: result.updatedAt || new Date().toISOString(),
+            // Keep the original creation date for display; expiry uses queuedAt.
+            createdAt: tweetElement.dataset.createdAt || result.updatedAt || new Date().toISOString(),
             authorId: currentUserId,
             authorName: window.profileData?.name || "You",
             kind: "edit",
