@@ -5,14 +5,11 @@ declare(strict_types=1);
 namespace Twitter\Tweet\Application\Moderation;
 
 use Throwable;
+use Twitter\Tweet\Application\Moderation\Exception\ModerationProviderInputException;
+use Twitter\Tweet\Application\Moderation\Exception\ModerationProviderTransientException;
 
 final class ModerationFlushProcessor implements ModerationFlushProcessorInterface
 {
-    private const int MAX_POISON_ATTEMPTS = 3;
-
-    /** @var array<string, int> */
-    private array $failedAttempts = [];
-
     public function __construct(
         private readonly ModerationConfig $config,
         private readonly ModerationTweetSourceInterface $tweetSource,
@@ -49,18 +46,32 @@ final class ModerationFlushProcessor implements ModerationFlushProcessorInterfac
             );
         }
 
+        $poisonIds = [];
+        $errorMessage = null;
+        $retryAfterSeconds = null;
+
         try {
             $decisions = $this->provider->moderateBatch($batch->items);
-        } catch (Throwable $e) {
-            $isTransientRateLimit = 429 === $e->getCode();
-            $poisonIds = $isTransientRateLimit ? [] : $this->handleBatchFailure($batch);
+        } catch (ModerationProviderInputException) {
+            // Some tweet in the batch may be the cause: retry the items one by one,
+            // so only the tweet that also fails on its own is marked FAILED.
+            [$decisions, $poisonIds, $transientError] = $this->moderateItemsOneByOne($batch->items);
 
-            return ModerationFlushReport::failure($e->getMessage(), $poisonIds);
+            if (null !== $transientError) {
+                $errorMessage = $transientError->getMessage();
+                $retryAfterSeconds = $transientError->retryAfterSeconds;
+            }
+        } catch (ModerationProviderTransientException $e) {
+            // Provider outage, timeout or rate limit: not the tweets' fault, keep them PENDING.
+            return ModerationFlushReport::failure($e->getMessage(), retryAfterSeconds: $e->retryAfterSeconds);
+        } catch (Throwable $e) {
+            // Unknown error: treat as transient, never discard tweets because of it.
+            return ModerationFlushReport::failure($e->getMessage());
         }
 
         [$approvedIds, $rejectedIds] = $this->splitDecisionIds($decisions);
 
-        $appliedDecisions = $this->statusUpdater->apply($decisions);
+        $appliedDecisions = [] !== $decisions ? $this->statusUpdater->apply($decisions) : [];
 
         $approvedAuthorIds = [];
         foreach ($appliedDecisions as $decision) {
@@ -75,8 +86,15 @@ final class ModerationFlushProcessor implements ModerationFlushProcessorInterfac
 
         $processedIds = array_merge($approvedIds, $rejectedIds);
 
-        foreach ($processedIds as $processedId) {
-            unset($this->failedAttempts[$processedId]);
+        if (null !== $errorMessage) {
+            return ModerationFlushReport::failure(
+                $errorMessage,
+                $poisonIds,
+                $retryAfterSeconds,
+                totalProcessed: count($processedIds),
+                approvedCount: count($approvedIds),
+                rejectedCount: count($rejectedIds),
+            );
         }
 
         $isFullBatch = count($candidates) >= $this->config->workerMaxFetchItems
@@ -88,6 +106,7 @@ final class ModerationFlushProcessor implements ModerationFlushProcessorInterfac
             rejectedCount: count($rejectedIds),
             estimatedTokens: $batch->estimatedTokens,
             isFullBatch: $isFullBatch,
+            poisonTweetIds: $poisonIds,
         );
     }
 
@@ -135,18 +154,35 @@ final class ModerationFlushProcessor implements ModerationFlushProcessorInterfac
     }
 
     /**
-     * @return list<string> Poison tweet IDs that exceeded max attempts and were marked failed
+     * Moderates each item in its own request after the whole batch was rejected as invalid input.
+     *
+     * An item that is rejected again on its own is a "poison" tweet and is marked FAILED.
+     * A transient error stops the isolation: remaining items stay PENDING for the next run.
+     *
+     * The extra requests are not reserved in the rate limiter: input errors are rare and the
+     * isolation is bounded by the batch size.
+     *
+     * @param list<ModerationBatchItem> $items
+     *
+     * @return array{list<ModerationDecision>, list<string>, ?ModerationProviderTransientException}
      */
-    private function handleBatchFailure(ModerationBatch $batch): array
+    private function moderateItemsOneByOne(array $items): array
     {
+        $decisions = [];
         $poisonIds = [];
+        $transientError = null;
 
-        foreach ($batch->items as $item) {
-            $this->failedAttempts[$item->tweetId] = ($this->failedAttempts[$item->tweetId] ?? 0) + 1;
-
-            if ($this->failedAttempts[$item->tweetId] >= self::MAX_POISON_ATTEMPTS) {
+        foreach ($items as $item) {
+            try {
+                array_push($decisions, ...$this->provider->moderateBatch([$item]));
+            } catch (ModerationProviderInputException) {
                 $poisonIds[] = $item->tweetId;
-                unset($this->failedAttempts[$item->tweetId]);
+            } catch (ModerationProviderTransientException $e) {
+                $transientError = $e;
+                break;
+            } catch (Throwable $e) {
+                $transientError = new ModerationProviderTransientException($e->getMessage(), null, $e);
+                break;
             }
         }
 
@@ -154,6 +190,6 @@ final class ModerationFlushProcessor implements ModerationFlushProcessorInterfac
             $this->statusUpdater->markFailed($poisonIds);
         }
 
-        return $poisonIds;
+        return [$decisions, $poisonIds, $transientError];
     }
 }

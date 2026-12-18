@@ -151,23 +151,20 @@ final class ModerationFlushWorkerCommand extends Command implements SignalableCo
                     continue;
                 }
 
+                if ([] !== $report->poisonTweetIds) {
+                    $output->writeln(sprintf(
+                        '<error>Handled %d poison tweet(s) marked FAILED: %s</error>',
+                        count($report->poisonTweetIds),
+                        implode(', ', $report->poisonTweetIds),
+                    ));
+                }
+
                 if (null !== $report->errorMessage) {
                     $output->writeln(sprintf('<error>Moderation provider error: %s</error>', $report->errorMessage));
-                    if ([] !== $report->poisonTweetIds) {
-                        $output->writeln(sprintf(
-                            '<error>Handled %d poison tweet(s) marked FAILED: %s</error>',
-                            count($report->poisonTweetIds),
-                            implode(', ', $report->poisonTweetIds),
-                        ));
-                    }
 
-                    $sleepSeconds = $errorBackoff;
-                    if (preg_match('/Retry-After:\s*(\d+)/i', $report->errorMessage, $matches)) {
-                        $retryAfter = (int) $matches[1];
-                        if ($retryAfter > 0) {
-                            $sleepSeconds = min(self::MAX_ERROR_BACKOFF_SECONDS, $retryAfter);
-                        }
-                    }
+                    $sleepSeconds = null !== $report->retryAfterSeconds && $report->retryAfterSeconds > 0
+                        ? min(self::MAX_ERROR_BACKOFF_SECONDS, $report->retryAfterSeconds)
+                        : $errorBackoff;
 
                     if (!$this->sleepWithLock($lock, $sleepSeconds, $output)) {
                         return Command::FAILURE;

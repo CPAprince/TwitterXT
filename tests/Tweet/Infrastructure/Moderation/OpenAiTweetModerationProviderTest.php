@@ -5,14 +5,18 @@ declare(strict_types=1);
 namespace Twitter\Tests\Tweet\Infrastructure\Moderation;
 
 use Nyholm\Psr7\Response;
+use OpenAI\Exceptions\ErrorException;
 use OpenAI\Exceptions\RateLimitException;
+use OpenAI\Exceptions\ServerException;
 use OpenAI\Responses\Moderations\CreateResponse;
 use OpenAI\Testing\ClientFake;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
-use RuntimeException;
+use Throwable;
+use Twitter\Tweet\Application\Moderation\Exception\ModerationProviderInputException;
+use Twitter\Tweet\Application\Moderation\Exception\ModerationProviderTransientException;
 use Twitter\Tweet\Application\Moderation\ModerationBatchItem;
 use Twitter\Tweet\Application\Moderation\ModerationConfig;
 use Twitter\Tweet\Application\Moderation\ModerationMode;
@@ -40,7 +44,7 @@ final class OpenAiTweetModerationProviderTest extends TestCase
         $provider = new OpenAiTweetModerationProvider($config);
         $items = [new ModerationBatchItem('tweet-1', 'Hello world', 3, 1)];
 
-        $this->expectException(RuntimeException::class);
+        $this->expectException(ModerationProviderTransientException::class);
         $this->expectExceptionMessageMatches('/OPENAI_API_KEY is not configured/');
 
         $provider->moderateBatch($items);
@@ -103,7 +107,7 @@ final class OpenAiTweetModerationProviderTest extends TestCase
         ];
 
         // Act & Assert
-        $this->expectException(RuntimeException::class);
+        $this->expectException(ModerationProviderInputException::class);
         $this->expectExceptionMessageMatches('/returned 1 result\(s\) for 2 input\(s\)/');
 
         $provider->moderateBatch($items);
@@ -130,17 +134,44 @@ final class OpenAiTweetModerationProviderTest extends TestCase
     }
 
     #[Test]
-    public function mapsRateLimitExceptionWithRetryAfterHeaderToRuntimeException(): void
+    public function mapsRateLimitExceptionToTransientExceptionWithRetryAfter(): void
     {
         $response = new Response(429, ['Retry-After' => '15']);
-        $clientFake = new ClientFake([new RateLimitException($response)]);
-        $provider = new OpenAiTweetModerationProvider($this->makeConfig(apiKey: null), $clientFake);
+        $exception = $this->captureException(new RateLimitException($response));
 
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionCode(429);
-        $this->expectExceptionMessage('OpenAI rate limit exceeded (Retry-After: 15 seconds).');
+        self::assertInstanceOf(ModerationProviderTransientException::class, $exception);
+        self::assertSame(15, $exception->retryAfterSeconds);
+        self::assertSame('OpenAI rate limit exceeded (Retry-After: 15 seconds).', $exception->getMessage());
+    }
 
-        $provider->moderateBatch([new ModerationBatchItem('tweet-1', 'Test', 2, 1)]);
+    #[Test]
+    public function mapsServerErrorToTransientException(): void
+    {
+        $exception = $this->captureException(new ServerException(new Response(503)));
+
+        self::assertInstanceOf(ModerationProviderTransientException::class, $exception);
+        self::assertNull($exception->retryAfterSeconds);
+    }
+
+    #[Test]
+    public function mapsBadRequestToInputException(): void
+    {
+        $exception = $this->captureException(
+            new ErrorException(['message' => 'Invalid input', 'type' => 'invalid_request_error', 'code' => null], new Response(400)),
+        );
+
+        self::assertInstanceOf(ModerationProviderInputException::class, $exception);
+        self::assertStringContainsString('HTTP 400', $exception->getMessage());
+    }
+
+    #[Test]
+    public function mapsAuthenticationErrorToTransientException(): void
+    {
+        $exception = $this->captureException(
+            new ErrorException(['message' => 'Incorrect API key', 'type' => 'invalid_request_error', 'code' => 'invalid_api_key'], new Response(401)),
+        );
+
+        self::assertInstanceOf(ModerationProviderTransientException::class, $exception);
     }
 
     #[Test]
@@ -161,6 +192,19 @@ final class OpenAiTweetModerationProviderTest extends TestCase
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    private function captureException(Throwable $clientError): Throwable
+    {
+        $provider = new OpenAiTweetModerationProvider($this->makeConfig(apiKey: null), new ClientFake([$clientError]));
+
+        try {
+            $provider->moderateBatch([new ModerationBatchItem('tweet-1', 'Test', 2, 1)]);
+        } catch (Throwable $e) {
+            return $e;
+        }
+
+        self::fail('Expected moderateBatch() to throw.');
+    }
 
     /**
      * Creates a provider with a fake API client injected via reflection.

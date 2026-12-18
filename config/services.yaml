@@ -261,6 +261,7 @@ services:
             - '../src/Tweet/Application/Moderation/ModerationDecision.php'
             - '../src/Tweet/Application/Moderation/ModerationRateLimitResult.php'
             - '../src/Tweet/Application/Moderation/ModerationTweetCandidate.php'
+            - '../src/Tweet/Application/Moderation/Exception/'
 
     Twitter\Tweet\Infrastructure\Moderation\:
         resource: '../src/Tweet/Infrastructure/Moderation/'

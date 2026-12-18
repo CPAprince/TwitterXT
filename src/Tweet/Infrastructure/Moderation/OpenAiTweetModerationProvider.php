@@ -6,10 +6,13 @@ namespace Twitter\Tweet\Infrastructure\Moderation;
 
 use OpenAI;
 use OpenAI\Contracts\ClientContract;
+use OpenAI\Exceptions\ErrorException;
 use OpenAI\Exceptions\RateLimitException;
-use RuntimeException;
 use Symfony\Component\HttpClient\HttpClient;
 use Symfony\Component\HttpClient\Psr18Client;
+use Throwable;
+use Twitter\Tweet\Application\Moderation\Exception\ModerationProviderInputException;
+use Twitter\Tweet\Application\Moderation\Exception\ModerationProviderTransientException;
 use Twitter\Tweet\Application\Moderation\ModerationBatchItem;
 use Twitter\Tweet\Application\Moderation\ModerationConfig;
 use Twitter\Tweet\Application\Moderation\ModerationDecision;
@@ -17,6 +20,8 @@ use Twitter\Tweet\Application\Moderation\TweetModerationProviderInterface;
 
 final class OpenAiTweetModerationProvider implements TweetModerationProviderInterface
 {
+    private const array INPUT_ERROR_STATUS_CODES = [400, 413, 422];
+
     public function __construct(
         private readonly ModerationConfig $config,
         private ?ClientContract $client = null,
@@ -29,7 +34,7 @@ final class OpenAiTweetModerationProvider implements TweetModerationProviderInte
         }
 
         if (!$this->config->hasApiKey()) {
-            throw new RuntimeException('OPENAI_API_KEY is not configured.');
+            throw new ModerationProviderTransientException('OPENAI_API_KEY is not configured.');
         }
 
         $this->client = OpenAI::factory()
@@ -62,14 +67,29 @@ final class OpenAiTweetModerationProvider implements TweetModerationProviderInte
                 'input' => $inputs,
             ]);
         } catch (RateLimitException $e) {
-            $retryAfter = (int) ($e->response->getHeaderLine('Retry-After') ?: $e->response->getHeaderLine('retry-after') ?: '0');
-            throw new RuntimeException($retryAfter > 0 ? sprintf('OpenAI rate limit exceeded (Retry-After: %d seconds).', $retryAfter) : 'OpenAI rate limit exceeded.', 429, $e);
+            $retryAfter = (int) ($e->response->getHeaderLine('Retry-After') ?: '0');
+
+            throw new ModerationProviderTransientException($retryAfter > 0 ? sprintf('OpenAI rate limit exceeded (Retry-After: %d seconds).', $retryAfter) : 'OpenAI rate limit exceeded.', $retryAfter > 0 ? $retryAfter : null, $e);
+        } catch (ErrorException $e) {
+            $statusCode = $e->getStatusCode();
+            $message = sprintf('OpenAI moderation API error (HTTP %d): %s', $statusCode, $e->getErrorMessage());
+
+            // Only these statuses can be caused by the submitted text. 401/403/404 (key, model)
+            // and other statuses are provider/configuration problems, not the tweets' fault.
+            if (in_array($statusCode, self::INPUT_ERROR_STATUS_CODES, true)) {
+                throw new ModerationProviderInputException($message, $statusCode, $e);
+            }
+
+            throw new ModerationProviderTransientException($message, null, $e);
+        } catch (Throwable $e) {
+            // Network errors, timeouts, 5xx (ServerException), unparsable responses.
+            throw new ModerationProviderTransientException(sprintf('OpenAI moderation API unavailable: %s', $e->getMessage()), null, $e);
         }
 
         $results = $response->results;
 
         if (count($results) !== count($items)) {
-            throw new RuntimeException(sprintf('OpenAI moderation API returned %d result(s) for %d input(s).', count($results), count($items)));
+            throw new ModerationProviderInputException(sprintf('OpenAI moderation API returned %d result(s) for %d input(s).', count($results), count($items)));
         }
 
         $decisions = [];

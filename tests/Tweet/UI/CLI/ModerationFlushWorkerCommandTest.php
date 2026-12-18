@@ -78,8 +78,7 @@ final class ModerationFlushWorkerCommandTest extends TestCase
     /**
      * Builds a fake sleeper that records requested sleeps and stops the worker after the first one.
      *
-     * @param list<int>                         $sleeps
-     * @param ModerationFlushWorkerCommand|null $command
+     * @param list<int> $sleeps
      */
     private function stoppingSleeper(array &$sleeps, ?ModerationFlushWorkerCommand &$command): Closure
     {
@@ -116,6 +115,30 @@ final class ModerationFlushWorkerCommandTest extends TestCase
         self::assertLessThanOrEqual(60, $sleeps[0]);
         // First refresh: regular TTL at the start of the loop; second: extended before sleeping.
         self::assertSame([null, (float) ($sleeps[0] + 30)], $refreshTtls);
+    }
+
+    #[Test]
+    public function sleepsForRetryAfterFromReportAndKeepsLock(): void
+    {
+        $refreshTtls = [];
+        $this->lock->method('acquire')->willReturn(true);
+        $this->lock->method('isAcquired')->willReturn(true);
+        $this->lock->method('refresh')->willReturnCallback(static function (?float $ttl = null) use (&$refreshTtls): void {
+            $refreshTtls[] = $ttl;
+        });
+        $this->lockFactory->method('createLock')->willReturn($this->lock);
+
+        $this->processor->method('processOnce')
+            ->willReturn(ModerationFlushReport::failure('OpenAI rate limit exceeded (Retry-After: 45 seconds).', retryAfterSeconds: 45));
+
+        $sleeps = [];
+        $command = null;
+        $command = $this->createCommand($this->stoppingSleeper($sleeps, $command));
+        $exitCode = $command->run(new ArrayInput([]), new BufferedOutput());
+
+        self::assertSame(Command::SUCCESS, $exitCode);
+        self::assertSame([45], $sleeps);
+        self::assertSame([null, 75.0], $refreshTtls);
     }
 
     #[Test]

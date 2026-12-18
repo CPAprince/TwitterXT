@@ -20,6 +20,7 @@ final readonly class ModerationFlushReport
         public bool $hasWork = false,
         public ?string $errorMessage = null,
         public array $poisonTweetIds = [],
+        public ?int $retryAfterSeconds = null,
     ) {}
 
     public static function empty(): self
@@ -38,12 +39,16 @@ final readonly class ModerationFlushReport
         );
     }
 
+    /**
+     * @param list<string> $poisonTweetIds
+     */
     public static function success(
         int $totalProcessed,
         int $approvedCount,
         int $rejectedCount,
         int $estimatedTokens,
         bool $isFullBatch,
+        array $poisonTweetIds = [],
     ): self {
         return new self(
             totalProcessed: $totalProcessed,
@@ -52,18 +57,32 @@ final readonly class ModerationFlushReport
             estimatedTokens: $estimatedTokens,
             isFullBatch: $isFullBatch,
             hasWork: true,
+            poisonTweetIds: $poisonTweetIds,
         );
     }
 
     /**
+     * A transient provider failure; the worker backs off (or waits $retryAfterSeconds) and retries.
+     * Items decided before the failure are already applied and counted.
+     *
      * @param list<string> $poisonTweetIds
      */
-    public static function failure(string $errorMessage, array $poisonTweetIds = []): self
-    {
+    public static function failure(
+        string $errorMessage,
+        array $poisonTweetIds = [],
+        ?int $retryAfterSeconds = null,
+        int $totalProcessed = 0,
+        int $approvedCount = 0,
+        int $rejectedCount = 0,
+    ): self {
         return new self(
+            totalProcessed: $totalProcessed,
+            approvedCount: $approvedCount,
+            rejectedCount: $rejectedCount,
             hasWork: true,
             errorMessage: $errorMessage,
             poisonTweetIds: $poisonTweetIds,
+            retryAfterSeconds: $retryAfterSeconds,
         );
     }
 }

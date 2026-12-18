@@ -10,6 +10,8 @@ use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use Twitter\Tweet\Application\Moderation\Exception\ModerationProviderInputException;
+use Twitter\Tweet\Application\Moderation\Exception\ModerationProviderTransientException;
 use Twitter\Tweet\Application\Moderation\ModeratedTweetsCacheInvalidatorInterface;
 use Twitter\Tweet\Application\Moderation\ModerationBatchBuilder;
 use Twitter\Tweet\Application\Moderation\ModerationConfig;
@@ -168,49 +170,127 @@ final class ModerationFlushProcessorTest extends TestCase
     }
 
     #[Test]
-    public function handlesPoisonTweetOnThirdFailure(): void
+    public function consecutiveTransientFailuresNeverMarkTweetsFailed(): void
     {
-        $candidate = new ModerationTweetCandidate('poison-tweet', 'Malicious payload', 1, 'user-1');
-        $this->tweetSource->method('findPending')->willReturn([$candidate]);
-        $this->rateLimiter->method('reserveCapacity')->willReturn(ModerationRateLimitResult::allowed());
-
-        $this->provider->method('moderateBatch')->willThrowException(new RuntimeException('OpenAI 500 internal error'));
-
-        // First failure
-        $report1 = $this->processor->processOnce();
-        self::assertSame('OpenAI 500 internal error', $report1->errorMessage);
-        self::assertSame([], $report1->poisonTweetIds);
-
-        // Second failure
-        $report2 = $this->processor->processOnce();
-        self::assertSame([], $report2->poisonTweetIds);
-
-        // Third failure: statusUpdater->markFailed should be called
-        $this->statusUpdater->expects(self::once())
-            ->method('markFailed')
-            ->with(['poison-tweet']);
-
-        $report3 = $this->processor->processOnce();
-        self::assertSame(['poison-tweet'], $report3->poisonTweetIds);
-    }
-
-    #[Test]
-    public function doesNotTreat429RateLimitAsPoisonPill(): void
-    {
-        $candidate = new ModerationTweetCandidate('tweet-1', 'Valid text', 1, 'user-1');
-        $this->tweetSource->method('findPending')->willReturn([$candidate]);
+        $this->tweetSource->method('findPending')->willReturn([
+            new ModerationTweetCandidate('tweet-1', 'First', 1, 'user-1'),
+            new ModerationTweetCandidate('tweet-2', 'Second', 1, 'user-2'),
+        ]);
         $this->rateLimiter->method('reserveCapacity')->willReturn(ModerationRateLimitResult::allowed());
 
         $this->provider->method('moderateBatch')
-            ->willThrowException(new RuntimeException('OpenAI rate limit exceeded (Retry-After: 5 seconds).', 429));
+            ->willThrowException(new ModerationProviderTransientException('Server error (HTTP 503) occurred.'));
 
-        $this->statusUpdater->expects(self::never())
-            ->method('markFailed');
+        $this->statusUpdater->expects(self::never())->method('markFailed');
+        $this->statusUpdater->expects(self::never())->method('apply');
 
-        for ($i = 0; $i < 5; ++$i) {
+        for ($i = 0; $i < 10; ++$i) {
             $report = $this->processor->processOnce();
-            self::assertSame('OpenAI rate limit exceeded (Retry-After: 5 seconds).', $report->errorMessage);
+            self::assertSame('Server error (HTTP 503) occurred.', $report->errorMessage);
             self::assertSame([], $report->poisonTweetIds);
         }
+    }
+
+    #[Test]
+    public function passesRetryAfterFromRateLimitedProviderToReport(): void
+    {
+        $this->tweetSource->method('findPending')->willReturn([new ModerationTweetCandidate('tweet-1', 'Valid text', 1, 'user-1')]);
+        $this->rateLimiter->method('reserveCapacity')->willReturn(ModerationRateLimitResult::allowed());
+
+        $this->provider->method('moderateBatch')
+            ->willThrowException(new ModerationProviderTransientException('OpenAI rate limit exceeded (Retry-After: 5 seconds).', 5));
+
+        $this->statusUpdater->expects(self::never())->method('markFailed');
+
+        $report = $this->processor->processOnce();
+
+        self::assertSame(5, $report->retryAfterSeconds);
+        self::assertSame([], $report->poisonTweetIds);
+    }
+
+    #[Test]
+    public function treatsUnknownProviderErrorAsTransient(): void
+    {
+        $this->tweetSource->method('findPending')->willReturn([new ModerationTweetCandidate('tweet-1', 'Valid text', 1, 'user-1')]);
+        $this->rateLimiter->method('reserveCapacity')->willReturn(ModerationRateLimitResult::allowed());
+
+        $this->provider->method('moderateBatch')->willThrowException(new RuntimeException('Something unexpected'));
+
+        $this->statusUpdater->expects(self::never())->method('markFailed');
+
+        $report = $this->processor->processOnce();
+
+        self::assertSame('Something unexpected', $report->errorMessage);
+    }
+
+    #[Test]
+    public function inputErrorInBatchMarksOnlyTheBadTweetFailed(): void
+    {
+        $this->tweetSource->method('findPending')->willReturn([
+            new ModerationTweetCandidate('good-1', 'Hello', 1, 'user-1'),
+            new ModerationTweetCandidate('bad', 'Broken payload', 1, 'user-2'),
+            new ModerationTweetCandidate('good-2', 'World', 1, 'user-3'),
+        ]);
+        $this->rateLimiter->method('reserveCapacity')->willReturn(ModerationRateLimitResult::allowed());
+
+        $this->provider->expects(self::exactly(4))
+            ->method('moderateBatch')
+            ->willReturnCallback(static function (array $items): array {
+                if (count($items) > 1 || 'bad' === $items[0]->tweetId) {
+                    throw new ModerationProviderInputException('OpenAI moderation API error (HTTP 400): Invalid input');
+                }
+
+                return [new ModerationDecision($items[0]->tweetId, true, 1, null, [], $items[0]->userId)];
+            });
+
+        $this->statusUpdater->expects(self::once())->method('markFailed')->with(['bad']);
+        $this->statusUpdater->expects(self::once())
+            ->method('apply')
+            ->with(self::callback(static fn (array $decisions): bool => ['good-1', 'good-2'] === array_map(
+                static fn (ModerationDecision $d): string => $d->tweetId,
+                $decisions,
+            )))
+            ->willReturnArgument(0);
+
+        $report = $this->processor->processOnce();
+
+        self::assertNull($report->errorMessage);
+        self::assertSame(['bad'], $report->poisonTweetIds);
+        self::assertSame(2, $report->totalProcessed);
+        self::assertSame(2, $report->approvedCount);
+    }
+
+    #[Test]
+    public function transientErrorDuringIsolationKeepsRemainingTweetsPending(): void
+    {
+        $this->tweetSource->method('findPending')->willReturn([
+            new ModerationTweetCandidate('t-1', 'One', 1, 'user-1'),
+            new ModerationTweetCandidate('t-2', 'Two', 1, 'user-1'),
+            new ModerationTweetCandidate('t-3', 'Three', 1, 'user-1'),
+        ]);
+        $this->rateLimiter->method('reserveCapacity')->willReturn(ModerationRateLimitResult::allowed());
+
+        $this->provider->expects(self::exactly(3))
+            ->method('moderateBatch')
+            ->willReturnCallback(static function (array $items): array {
+                if (count($items) > 1) {
+                    throw new ModerationProviderInputException('Invalid input');
+                }
+                if ('t-2' === $items[0]->tweetId) {
+                    throw new ModerationProviderTransientException('OpenAI rate limit exceeded.', 7);
+                }
+
+                return [new ModerationDecision($items[0]->tweetId, true, 1, null, [], $items[0]->userId)];
+            });
+
+        $this->statusUpdater->expects(self::never())->method('markFailed');
+        $this->statusUpdater->expects(self::once())->method('apply')->willReturnArgument(0);
+
+        $report = $this->processor->processOnce();
+
+        self::assertSame('OpenAI rate limit exceeded.', $report->errorMessage);
+        self::assertSame(7, $report->retryAfterSeconds);
+        self::assertSame([], $report->poisonTweetIds);
+        self::assertSame(1, $report->totalProcessed);
     }
 }
